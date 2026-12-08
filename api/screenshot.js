@@ -62,13 +62,18 @@ function findLocalChromeExecutable() {
   return null;
 }
 
+let cachedExecutablePathPromise = null;
+
 async function getLaunchOptions() {
   // On Vercel / AWS Lambda (Linux), always use @sparticuz/chromium.
   if (process.env.VERCEL || process.platform === "linux") {
     chromium.setGraphicsMode = false;
+    if (!cachedExecutablePathPromise) {
+      cachedExecutablePathPromise = chromium.executablePath();
+    }
     return {
       args: chromium.args,
-      executablePath: await chromium.executablePath(),
+      executablePath: await cachedExecutablePathPromise,
       headless: true,
     };
   }
@@ -133,13 +138,52 @@ export default async function handler(req, res) {
     });
 
     const page = await context.newPage();
+
+    // Load DOM first, then give networkidle and live Excel/API hydration a bounded
+    // window so slow third-party fetches never push the function past Vercel's timeout.
+    const startedAt = Date.now();
+    const MAX_BUDGET_MS = 48000;
+    const remainingMs = () => Math.max(0, MAX_BUDGET_MS - (Date.now() - startedAt));
+
     await page.goto(targetUrl.toString(), {
-      waitUntil: "networkidle",
-      timeout: 20000,
+      waitUntil: "domcontentloaded",
+      timeout: Math.min(20000, Math.max(5000, remainingMs())),
     });
 
-    if (waitMs > 0) {
-      await page.waitForTimeout(waitMs);
+    const idleBudget = Math.min(20000, remainingMs());
+    if (idleBudget > 1000) {
+      await page.waitForLoadState("networkidle", { timeout: idleBudget }).catch(() => {});
+    }
+
+    // If the dashboard exposes an in-flight live data promise, wait briefly for it to finish.
+    const liveDataBudget = Math.min(12000, remainingMs());
+    if (liveDataBudget > 1000) {
+      await page
+        .evaluate(
+          (ms) =>
+            new Promise((resolve) => {
+              const p = window.LIVE_DATA_PROMISE;
+              if (!p || typeof p.then !== "function") return resolve();
+              const timer = setTimeout(resolve, ms);
+              p.then(
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                }
+              );
+            }),
+          liveDataBudget
+        )
+        .catch(() => {});
+    }
+
+    const effectiveWait = Math.min(waitMs, remainingMs());
+    if (effectiveWait > 0) {
+      await page.waitForTimeout(effectiveWait);
     }
 
     const screenshotBuffer = await page.screenshot({
