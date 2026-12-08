@@ -150,6 +150,28 @@ export default async function handler(req, res) {
       timeout: Math.min(20000, Math.max(5000, remainingMs())),
     });
 
+    // Hide the left navigation sidebar (which auto-expands when headless cursor is at 0,0)
+    // and floating right-edge drawers/tabs so email snapshots are clean and unobstructed.
+    await page
+      .addStyleTag({
+        content: `
+          .sidebar-nav,
+          .filter-toggle-btn,
+          .filter-sidebar,
+          .filter-backdrop,
+          .hisense-ai-launcher,
+          .ai-copilot-launcher,
+          .hisense-ai-drawer,
+          .hisense-ai-widget {
+            display: none !important;
+          }
+          body {
+            padding-left: 0 !important;
+          }
+        `,
+      })
+      .catch(() => {});
+
     const idleBudget = Math.min(20000, remainingMs());
     if (idleBudget > 1000) {
       await page.waitForLoadState("networkidle", { timeout: idleBudget }).catch(() => {});
@@ -185,6 +207,10 @@ export default async function handler(req, res) {
     if (effectiveWait > 0) {
       await page.waitForTimeout(effectiveWait);
     }
+
+    // Trigger resize so Chart.js canvases fit the full unobstructed viewport width.
+    await page.evaluate(() => window.dispatchEvent(new Event("resize"))).catch(() => {});
+    await page.waitForTimeout(200);
 
     const screenshotBuffer = await page.screenshot({
       type: "png",
